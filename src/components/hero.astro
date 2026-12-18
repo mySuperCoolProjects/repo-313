@@ -1,0 +1,438 @@
+<div id="loading">LOADING IMAGE...</div>
+<input type="file" id="image-upload" accept="image/*" style="display: none;" />
+<canvas id="webgl-canvas"></canvas>
+
+<style is:global>
+  body,
+  html {
+    padding: 0;
+    margin: 0;
+    overscroll-behavior: none;
+    overflow: hidden;
+    background-color: #000;
+  }
+
+  #webgl-canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+
+  #loading {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    color: #fff;
+    background: rgba(0, 0, 0, 0.6);
+    padding: 15px 30px;
+    border-radius: 50px;
+    font-family: Arial;
+    font-size: 12px;
+    letter-spacing: 1px;
+    pointer-events: none;
+    transition: opacity 0.5s ease;
+    z-index: 100;
+  }
+</style>
+
+<script>
+  import {
+    CanvasTexture,
+    LinearFilter,
+    Mesh,
+    OrthographicCamera,
+    PlaneGeometry,
+    Scene,
+    ShaderMaterial,
+    Vector2,
+    WebGLRenderer,
+  } from 'three';
+  import GUI from 'lil-gui';
+  import { baseUrl } from '@/utils/functions';
+
+  type TrailPoint = {
+    x: number;
+    y: number;
+    dx: number;
+    dy: number;
+  };
+
+  const params = {
+    imageUrl: baseUrl('/assets/liquid-cursor-bg.avif'),
+    pointsNumber: 10,
+    spring: 0.4,
+    friction: 0.5,
+    thickness: 10,
+    strength: 0.05,
+    rgbShift: 0.05,
+    uploadImage: () => {
+      (document.getElementById('image-upload') as HTMLInputElement).click();
+    },
+  };
+
+  let scene: Scene | undefined;
+  let camera: OrthographicCamera | undefined;
+  let renderer: WebGLRenderer | undefined;
+  let material: ShaderMaterial | undefined;
+  let bgTexture: CanvasTexture | undefined;
+  let dispTexture: CanvasTexture | undefined;
+
+  let bgCanvas: HTMLCanvasElement | undefined;
+  let bgCtx: CanvasRenderingContext2D | null = null;
+  let dispCanvas: HTMLCanvasElement | undefined;
+  let dispCtx: CanvasRenderingContext2D | null = null;
+
+  let bgImage: HTMLImageElement | null = null;
+
+  let mouseMoved = false;
+  const pointer = {
+    x: 0.5 * window.innerWidth,
+    y: 0.5 * window.innerHeight,
+  };
+
+  let trail: TrailPoint[] = [];
+
+  init();
+
+  function init() {
+    const upload = document.getElementById('image-upload') as HTMLInputElement;
+    upload.addEventListener('change', (e: Event) => {
+      const input = e.target as HTMLInputElement;
+      const file = input.files?.[0];
+      if (file) {
+        const reader = new FileReader();
+        reader.onload = (event: ProgressEvent<FileReader>) => {
+          loadImage(event.target?.result as string);
+        };
+        reader.readAsDataURL(file);
+      }
+      input.value = '';
+    });
+
+    loadImage(params.imageUrl);
+  }
+
+  function loadImage(url: string) {
+    (document.getElementById('loading') as HTMLElement).style.opacity = '1';
+
+    const img = new Image();
+
+    img.src = url;
+
+    img.onload = () => {
+      bgImage = img;
+      (document.getElementById('loading') as HTMLElement).style.opacity = '0';
+
+      if (!scene) {
+        setupWebgl();
+      } else {
+        const dpr = Math.min(window.devicePixelRatio, 2);
+        setupBackgroundCanvas(dpr);
+      }
+    };
+  }
+
+  function setupWebgl() {
+    const dpr = Math.min(window.devicePixelRatio, 2);
+
+    setupBackgroundCanvas(dpr);
+    setupDisplacementCanvas(dpr);
+    initTrail();
+
+    bgTexture = new CanvasTexture(bgCanvas as HTMLCanvasElement);
+    bgTexture.minFilter = LinearFilter;
+    bgTexture.magFilter = LinearFilter;
+    bgTexture.generateMipmaps = false;
+
+    dispTexture = new CanvasTexture(dispCanvas as HTMLCanvasElement);
+    dispTexture.minFilter = LinearFilter;
+    dispTexture.magFilter = LinearFilter;
+    dispTexture.generateMipmaps = false;
+
+    scene = new Scene();
+    camera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+    let mainCanvas = document.getElementById(
+      'webgl-canvas',
+    ) as HTMLCanvasElement;
+    const newCanvas = document.createElement('canvas');
+    newCanvas.id = 'webgl-canvas';
+    (mainCanvas.parentNode as Node).replaceChild(newCanvas, mainCanvas);
+    mainCanvas = newCanvas;
+
+    renderer = new WebGLRenderer({
+      canvas: mainCanvas,
+      antialias: true,
+      alpha: false,
+    });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(dpr);
+
+    material = new ShaderMaterial({
+      uniforms: {
+        u_bg: { value: bgTexture },
+        u_disp: { value: dispTexture },
+        u_resolution: {
+          value: new Vector2(window.innerWidth * dpr, window.innerHeight * dpr),
+        },
+        u_strength: { value: params.strength },
+        u_rgbShift: { value: params.rgbShift },
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        varying vec2 vUv;
+        uniform sampler2D u_bg;
+        uniform sampler2D u_disp;
+        uniform vec2 u_resolution;
+        uniform float u_strength;
+        uniform float u_rgbShift;
+
+        void main() {
+          vec2 uv = vUv;
+
+          vec2 texel = vec2(3.0 / u_resolution.x, 3.0 / u_resolution.y);
+
+          float disp = texture2D(u_disp, uv).r;
+
+          float right = texture2D(u_disp, uv + vec2(texel.x, 0.0)).r;
+          float left = texture2D(u_disp, uv - vec2(texel.x, 0.0)).r;
+          float top = texture2D(u_disp, uv + vec2(0.0, texel.y)).r;
+          float bottom = texture2D(u_disp, uv - vec2(0.0, texel.y)).r;
+
+          float dx = right - left;
+          float dy = top - bottom;
+
+          vec2 offset = vec2(dx, dy) * u_strength * 2.0;
+
+          float r = texture2D(u_bg, uv + offset * (1.0 + u_rgbShift)).r;
+          float g = texture2D(u_bg, uv + offset).g;
+          float b = texture2D(u_bg, uv + offset * (1.0 - u_rgbShift)).b;
+
+          gl_FragColor = vec4(r, g, b, 1.0);
+        }
+      `,
+    });
+
+    const geometry = new PlaneGeometry(2, 2);
+    const mesh = new Mesh(geometry, material);
+    scene.add(mesh);
+
+    setupGUI();
+    window.addEventListener('resize', onWindowResize);
+    window.addEventListener('mousemove', onPointerMove);
+    window.addEventListener('touchmove', onPointerMove, { passive: false });
+
+    animate(0);
+  }
+
+  function setupBackgroundCanvas(dpr: number) {
+    if (!bgCanvas) {
+      bgCanvas = document.createElement('canvas');
+      bgCtx = bgCanvas.getContext('2d');
+    }
+
+    const w = window.innerWidth * dpr;
+    const h = window.innerHeight * dpr;
+    bgCanvas.width = w;
+    bgCanvas.height = h;
+
+    if (!bgCtx || !bgImage) return;
+    bgCtx.fillStyle = '#000000';
+    bgCtx.fillRect(0, 0, w, h);
+
+    const imgRatio = bgImage.width / bgImage.height;
+    const canvasRatio = w / h;
+
+    let drawW: number;
+    let drawH: number;
+    let drawX: number;
+    let drawY: number;
+
+    if (imgRatio > canvasRatio) {
+      drawH = h;
+      drawW = h * imgRatio;
+      drawX = (w - drawW) / 2;
+      drawY = 0;
+    } else {
+      drawW = w;
+      drawH = w / imgRatio;
+      drawX = 0;
+      drawY = (h - drawH) / 2;
+    }
+
+    bgCtx.drawImage(bgImage, drawX, drawY, drawW, drawH);
+
+    if (bgTexture) bgTexture.needsUpdate = true;
+  }
+
+  function setupDisplacementCanvas(dpr: number) {
+    if (!dispCanvas) {
+      dispCanvas = document.createElement('canvas');
+      dispCtx = dispCanvas.getContext('2d');
+    }
+
+    dispCanvas.width = window.innerWidth * dpr;
+    dispCanvas.height = window.innerHeight * dpr;
+  }
+
+  function initTrail() {
+    trail = new Array(params.pointsNumber);
+    for (let i = 0; i < params.pointsNumber; i++) {
+      trail[i] = { x: pointer.x, y: pointer.y, dx: 0, dy: 0 };
+    }
+  }
+
+  function onPointerMove(e: MouseEvent | TouchEvent) {
+    mouseMoved = true;
+    if ('touches' in e) {
+      pointer.x = e.touches[0].clientX;
+      pointer.y = e.touches[0].clientY;
+    } else {
+      pointer.x = e.clientX;
+      pointer.y = e.clientY;
+    }
+  }
+
+  function onWindowResize() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const dpr = Math.min(window.devicePixelRatio, 2);
+
+    (renderer as WebGLRenderer).setSize(w, h);
+    (material as ShaderMaterial).uniforms.u_resolution.value.set(
+      w * dpr,
+      h * dpr,
+    );
+
+    setupBackgroundCanvas(dpr);
+    setupDisplacementCanvas(dpr);
+  }
+
+  function setupGUI() {
+    const gui = new GUI({ title: 'Settings' });
+
+    gui.add(params, 'uploadImage').name('Upload Local Image');
+
+    const shaderFolder = gui.addFolder('Shader & Rendering');
+    shaderFolder.add(params, 'thickness', 1, 100, 1).name('Brush Thickness');
+    shaderFolder
+      .add(params, 'strength', 0.01, 0.2)
+      .name('Distortion Strength')
+      .onChange(
+        (v: number) =>
+          ((material as ShaderMaterial).uniforms.u_strength.value = v),
+      );
+    shaderFolder
+      .add(params, 'rgbShift', 0.0, 0.2)
+      .name('RGB Shift')
+      .onChange(
+        (v: number) =>
+          ((material as ShaderMaterial).uniforms.u_rgbShift.value = v),
+      );
+
+    const physFolder = gui.addFolder('Trail Physics');
+    physFolder
+      .add(params, 'pointsNumber', 2, 50, 1)
+      .name('Tail Length')
+      .onChange((len: number) => {
+        const currentLen = trail.length;
+        if (len > currentLen) {
+          for (let i = currentLen; i < len; i++) {
+            trail.push({
+              x: trail[currentLen - 1]?.x || pointer.x,
+              y: trail[currentLen - 1]?.y || pointer.y,
+              dx: 0,
+              dy: 0,
+            });
+          }
+        } else if (len < currentLen) {
+          trail.splice(len);
+        }
+      });
+    physFolder.add(params, 'spring', 0.1, 0.9).name('Spring');
+    physFolder.add(params, 'friction', 0.1, 0.9).name('Friction');
+
+    gui.close();
+  }
+
+  function animate(t: number) {
+    requestAnimationFrame(animate);
+    if (!material) return;
+
+    const dpr = Math.min(window.devicePixelRatio, 2);
+
+    if (!mouseMoved) {
+      pointer.x =
+        (0.5 + 0.3 * Math.cos(0.002 * t) * Math.sin(0.005 * t)) *
+        window.innerWidth;
+      pointer.y =
+        (0.5 + 0.2 * Math.cos(0.005 * t) + 0.1 * Math.cos(0.01 * t)) *
+        window.innerHeight;
+    }
+
+    trail.forEach((p: TrailPoint, pIdx: number) => {
+      const prev = pIdx === 0 ? pointer : trail[pIdx - 1];
+      const spring = pIdx === 0 ? 0.4 * params.spring : params.spring;
+
+      p.dx += (prev.x - p.x) * spring;
+      p.dy += (prev.y - p.y) * spring;
+      p.dx *= params.friction;
+      p.dy *= params.friction;
+      p.x += p.dx;
+      p.y += p.dy;
+    });
+
+    if (!dispCtx) return;
+    dispCtx.fillStyle = 'black';
+    dispCtx.fillRect(
+      0,
+      0,
+      (dispCanvas as HTMLCanvasElement).width,
+      (dispCanvas as HTMLCanvasElement).height,
+    );
+
+    dispCtx.lineCap = 'round';
+    dispCtx.lineJoin = 'round';
+    dispCtx.shadowBlur = params.thickness * 0.2 * dpr;
+    dispCtx.shadowColor = 'white';
+    dispCtx.strokeStyle = 'white';
+
+    dispCtx.beginPath();
+    dispCtx.moveTo(trail[0].x * dpr, trail[0].y * dpr);
+
+    for (let i = 1; i < trail.length - 1; i++) {
+      const xc = 0.5 * (trail[i].x + trail[i + 1].x);
+      const yc = 0.5 * (trail[i].y + trail[i + 1].y);
+
+      dispCtx.quadraticCurveTo(
+        trail[i].x * dpr,
+        trail[i].y * dpr,
+        xc * dpr,
+        yc * dpr,
+      );
+      dispCtx.lineWidth = Math.max(
+        1,
+        params.thickness * dpr * ((trail.length - i) / trail.length),
+      );
+      dispCtx.stroke();
+    }
+    dispCtx.lineTo(
+      trail[trail.length - 1].x * dpr,
+      trail[trail.length - 1].y * dpr,
+    );
+    dispCtx.stroke();
+
+    if (dispTexture) dispTexture.needsUpdate = true;
+    (renderer as WebGLRenderer).render(
+      scene as Scene,
+      camera as OrthographicCamera,
+    );
+  }
+</script>
